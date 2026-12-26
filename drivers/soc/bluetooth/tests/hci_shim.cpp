@@ -1356,6 +1356,108 @@ static void testExtAdvSetRandDeferredReplay()
   toCtrl.clear();
 }
 
+static void testHciResetResyncsWedgedRxFramer()
+{
+  ErhaiBtHciShim shim;
+  shim.resetController();
+
+  // 1. Reproduce live v0.16.0 wake RX desync (#722): corrupted burst leaves rxFramer wedged
+  // mid-frame inside a spurious <= kMaxRxFrameBytes ACL frame (len=1500 -> total=1505).
+  const uint8_t spuriousAclStart[9] = {0x02, 0x11, 0x22, 0xdc, 0x05, 0xaa, 0xbb, 0xcc, 0xdd};
+  assert(shim.forwardRealRx(spuriousAclStart, sizeof(spuriousAclStart), [](const uint8_t *, size_t n) { return n; }) ==
+         sizeof(spuriousAclStart));
+  assert(shim.rxFramer.pos == 9u && shim.rxFramer.total == 1505u);
+
+  // bluetoothd crashes and restarts: resetSession() intentionally keeps rxFramer.
+  shim.resetSession();
+  assert(shim.rxFramer.pos == 9u);
+
+  // New bluetoothd sends HCI_Reset (0x0c03) and controller replies with clean 7-byte Command Complete.
+  Fifo txIn;
+  std::vector<std::vector<uint8_t>> toCtrl;
+  std::vector<uint8_t> toHost;
+  txIn.push({0x01, 0x03, 0x0c, 0x00});
+  drainAllTx(shim, txIn, toCtrl, toHost);
+  assert(toCtrl.size() == 1u && toHost.empty());
+  toCtrl.clear();
+
+  // Feed 1 byte at a time with leading garbage + failed-status 0x0c03 CC (must NOT resync)
+  // followed by successful 0x0c03 Command Complete (status 0x00) + a subsequent event byte.
+  const uint8_t rxStream[] = {
+      0xde, 0xad,
+      0x04, 0x0e, 0x04, 0x01, 0x03, 0x0c, 0x01,  // non-zero status: must keep waiting
+      0x04, 0x0e, 0x04, 0x01, 0x03, 0x0c, 0x00,  // success: exact H4 boundary
+  };
+  for (size_t i = 0; i < sizeof(rxStream); ++i) {
+    assert(shim.forwardRealRx(rxStream + i, 1u, [&](const uint8_t *p, size_t n) {
+      toHost.insert(toHost.end(), p, p + n);
+      return n;
+    }) == 1u);
+    if (i + 1u < sizeof(rxStream)) assert(shim.rxFramer.pos != 0u);
+  }
+  assert(shim.rxFramer.pos == 0u);
+  assert(shim.takeRxResetComplete());
+  assert(!shim.takeRxResetComplete());
+  assert(toHost.size() == sizeof(rxStream));
+  toHost.clear();
+
+  // Next command from bluetoothd is synthetic SRS 0xfdd0 (sub 0x01, 0x17); it must drain immediately.
+  txIn.push({0x01, 0xd0, 0xfd, 0x02, 0x01, 0x17});
+  const int action = shim.pullFrame([&](uint8_t *dst, uint32_t max) { return txIn.take(dst, max); });
+  assert(action == 2);
+  assert(shim.hasDrainableRx());
+  shim.drainRx([&](const uint8_t *p, size_t n) {
+    toHost.insert(toHost.end(), p, p + n);
+    return n;
+  });
+  const std::vector<uint8_t> expectedFdd0 = {
+      0x04, 0x0e, 0x09, 0x01, 0xd0, 0xfd, 0x00, 0x01, 0x17, 0xb8, 0x79, 0x01,
+  };
+  assert(toHost == expectedFdd0);
+  toHost.clear();
+
+  // 2. Straddling alignment edge case: only 2 bytes left in phantom frame so byte 2 of CC (0x04)
+  // would otherwise start a new bogus event header unless resync stays armed until 0x0c03 CC completes.
+  const uint8_t shortPhantom[5] = {0x04, 0xff, 0x04, 0xaa, 0xbb};  // total=7, pos=5 (2 bytes remaining)
+  assert(shim.forwardRealRx(shortPhantom, sizeof(shortPhantom), [](const uint8_t *, size_t n) { return n; }) ==
+         sizeof(shortPhantom));
+  assert(shim.rxFramer.pos == 5u && shim.rxFramer.total == 7u);
+  txIn.push({0x01, 0x03, 0x0c, 0x00});
+  drainAllTx(shim, txIn, toCtrl, toHost);
+  toCtrl.clear();
+  const uint8_t ccResetAndFollowup[] = {
+      0x04, 0x0e, 0x04, 0x01, 0x03, 0x0c, 0x00,
+      0x04, 0x0e, 0x0c, 0x01, 0x01, 0x10, 0x00, 0x0e, 0x00, 0x00, 0x0e, 0x1d, 0x00, 0xab, 0x7f,
+  };
+  // Stops at exact 0x0c03 CC boundary so caller can reset H4Decoder before the next packet.
+  const size_t firstChunk = shim.forwardRealRx(ccResetAndFollowup, sizeof(ccResetAndFollowup),
+                                               [](const uint8_t *, size_t n) { return n; });
+  assert(firstChunk == 7u && shim.rxFramer.pos == 0u && shim.takeRxResetComplete());
+  const size_t secondChunk = shim.forwardRealRx(ccResetAndFollowup + firstChunk,
+                                                sizeof(ccResetAndFollowup) - firstChunk,
+                                                [](const uint8_t *, size_t n) { return n; });
+  assert(secondChunk == 15u && shim.rxFramer.pos == 0u && !shim.takeRxResetComplete());
+
+  // 3. Healthy synchronized stream (rxFramer.pos == 0 on HCI_Reset): an in-flight ACL payload
+  // embedding a look-alike 0x0c03 Command Complete must NOT trigger mid-frame resync.
+  assert(shim.rxFramer.pos == 0u);
+  txIn.push({0x01, 0x03, 0x0c, 0x00});
+  drainAllTx(shim, txIn, toCtrl, toHost);
+  toCtrl.clear();
+  const uint8_t aclWithEmbeddedCc[14] = {
+      0x02, 0x40, 0x20, 0x09, 0x00,             // ACL header: payload len = 9 (total = 14)
+      0x04, 0x0e, 0x04, 0x01, 0x03, 0x0c, 0x00, // embedded look-alike 0x0c03 CC at offset 5..11
+      0x02, 0x99,                               // last 2 bytes of ACL payload
+  };
+  assert(shim.forwardRealRx(aclWithEmbeddedCc, 12u, [](const uint8_t *, size_t n) { return n; }) == 12u);
+  assert(shim.rxFramer.pos == 12u && shim.rxFramer.total == 14u);
+  assert(shim.forwardRealRx(aclWithEmbeddedCc + 12u, 2u, [](const uint8_t *, size_t n) { return n; }) == 2u);
+  assert(shim.rxFramer.pos == 0u);
+  const uint8_t realCc[7] = {0x04, 0x0e, 0x04, 0x01, 0x03, 0x0c, 0x00};
+  assert(shim.forwardRealRx(realCc, sizeof(realCc), [](const uint8_t *, size_t n) { return n; }) == 7u);
+  assert(shim.rxFramer.pos == 0u && shim.takeRxResetComplete());
+}
+
 }  // namespace
 
 int main()
@@ -1371,6 +1473,7 @@ int main()
   testPlacementNewAndPassiveBle50();
   testSrsAtomicScanTranslation();
   testExtAdvSetRandDeferredReplay();
-  std::puts("hci_shim: Broadcom VSCs, SRS atomic scan translation, deferred ExtAdv rand-addr replay, continuous RX framer, LE address/mask/PB sanitization, ready events, HFP/SCO routing, oversized drop and A2DP MTU PASS");
+  testHciResetResyncsWedgedRxFramer();
+  std::puts("hci_shim: Broadcom VSCs, SRS atomic scan translation, deferred ExtAdv rand-addr replay, continuous RX framer, HCI_Reset RX resync, LE address/mask/PB sanitization, ready events, HFP/SCO routing, oversized drop and A2DP MTU PASS");
   return 0;
 }

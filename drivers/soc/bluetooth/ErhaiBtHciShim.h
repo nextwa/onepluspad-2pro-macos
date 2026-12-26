@@ -54,6 +54,8 @@ struct ErhaiBtHciShim {
   struct RxFramer {
     uint8_t hdr[7] = {};
     uint8_t leMeta[16] = {};
+    uint8_t resetTail[7] = {};
+    uint8_t resetTailLen = 0;
     size_t pos = 0;
     size_t total = 0;
     bool patchCmdMask = false;
@@ -61,7 +63,16 @@ struct ErhaiBtHciShim {
     bool watchLeFeat = false;
     bool watchLeMeta = false;
     bool stopAfterFrame = false;
+    bool resyncOnResetCc = false;
   } rxFramer;
+
+  bool rxResetComplete = false;
+  bool takeRxResetComplete()
+  {
+    const bool was = rxResetComplete;
+    rxResetComplete = false;
+    return was;
+  }
 
   bool sawLeMaskThisFrame = false;
   bool hasRandomAddress = false;
@@ -199,6 +210,7 @@ struct ErhaiBtHciShim {
   {
     resetSession();
     rxFramer = RxFramer{};
+    rxResetComplete = false;
     resetControllerState();
   }
 
@@ -330,6 +342,13 @@ struct ErhaiBtHciShim {
   {
     if (opcode == 0x0c03u) {
       resetControllerState();
+      // Bluetooth Core Spec Vol 4 Part E 7.3.2 (HCI_Reset): Command Complete (0x0c03, status 0x00)
+      // marks an exact H4 packet boundary. If a prior RX burst left rxFramer mid-frame, arm resync
+      // so the controller's reply restores pos == 0 instead of permanently blocking drainShimRx().
+      if (plen == 0u && rxFramer.pos != 0u) {
+        rxFramer.resyncOnResetCc = true;
+        rxFramer.resetTailLen = 0u;
+      }
     } else if (opcode == 0x2005u && plen == 6u) {
       hasRandomAddress = true;
     } else if (opcode == 0x2035u && plen == 7u) {
@@ -458,6 +477,23 @@ struct ErhaiBtHciShim {
   // NEXT is the byte after B, -1 while it has not arrived.
   static uint8_t filterRxByte(RxFramer &f, uint8_t b, ErhaiBtHciShim *self = nullptr, int next = -1)
   {
+    if (f.resyncOnResetCc) {
+      if (f.resetTailLen < sizeof(f.resetTail)) {
+        f.resetTail[f.resetTailLen++] = b;
+      } else {
+        for (size_t k = 0; k + 1u < sizeof(f.resetTail); ++k) f.resetTail[k] = f.resetTail[k + 1u];
+        f.resetTail[sizeof(f.resetTail) - 1u] = b;
+      }
+      if (f.resetTailLen == sizeof(f.resetTail) &&
+          f.resetTail[0] == 0x04u && f.resetTail[1] == 0x0eu && f.resetTail[2] == 0x04u &&
+          f.resetTail[3] >= 0x01u && f.resetTail[4] == 0x03u && f.resetTail[5] == 0x0cu &&
+          f.resetTail[6] == 0x00u) {
+        f = RxFramer{};
+        f.stopAfterFrame = true;
+        if (self) self->rxResetComplete = true;
+      }
+      return b;
+    }
     if (f.pos == 0) {
       f.hdr[0] = b;
       f.patchCmdMask = false;
@@ -581,7 +617,12 @@ struct ErhaiBtHciShim {
 
     ++f.pos;
     if (f.pos >= f.total) {
-      if (f.watchLeFeat && self && f.total == 15u) {
+      if (f.hdr[0] == 0x04u && f.hdr[1] == 0x0eu && f.hdr[2] == 0x04u &&
+          f.hdr[3] >= 0x01u && f.hdr[4] == 0x03u && f.hdr[5] == 0x0cu &&
+          b == 0x00u && f.total == 7u) {
+        f.stopAfterFrame = true;
+        if (self) self->rxResetComplete = true;
+      } else if (f.watchLeFeat && self && f.total == 15u) {
         for (size_t i = 0; i < 8u; ++i) self->leFeatures[i] = f.leMeta[i];
         self->hasLeFeatures = true;
       } else if (f.watchLeMeta) {
@@ -984,10 +1025,11 @@ struct ErhaiBtHciShim {
       }
       if (chunk == 0) break;
       const size_t took = deliver(tmp, chunk);
+      const bool wasReset = rxResetComplete;
       for (size_t i = 0; i < took; ++i)
         (void)filterRxByte(rxFramer, p[totalAccepted + i], this);
       totalAccepted += took;
-      if (took < chunk) break;
+      if (took < chunk || (!wasReset && rxResetComplete)) break;
     }
     return totalAccepted;
   }

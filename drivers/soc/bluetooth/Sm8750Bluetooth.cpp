@@ -1123,6 +1123,10 @@ void Sm8750Bluetooth::pump()
       memmove(gStream, gStream + taken, p.rawHave - taken);
       p.rawHave -= taken;
       fObserved -= taken;
+      if (fShim->takeRxResetComplete() && !fRxDecoder.idle()) {
+        fRxDecoder.reset();
+        fObserved = 0;
+      }
       drainShimRx();
     }
   };
