@@ -981,6 +981,7 @@ bool Sm8750Bluetooth::publishRadio()
        radio->setProperty("local-mac-address", gAddress, 6);
   if (!ok || !radio->attach(IOService::getPlatform())) { radio->release(); return false; }
   fRadio = radio;
+  if (fShim) fShim->setExpectedBdAddrDisplay(gAddress);
   radio->registerService();
   return true;
 }
@@ -1098,7 +1099,7 @@ void Sm8750Bluetooth::pump()
     if (fShim->rxFramer.pos != 0 || !fShim->rxAvailable()) return;
     (void)fShim->drainRx(deliverToTty);
   };
-  auto flush = [&]() {
+  auto flush = [&]() -> bool {
     (void)fShim->drainHeldRx(deliverToTty);
     drainShimRx();
     if (p.rawHave > fObserved) {
@@ -1119,6 +1120,11 @@ void Sm8750Bluetooth::pump()
       const size_t taken = fShim->forwardRealRx(gStream, p.rawHave, [](const uint8_t *buf, size_t len) -> size_t {
         return qbt_transport_receive(buf, uint32_t(len));
       });
+      if (fShim->takeBdAddrMismatch()) {
+        note("bt-path1: controller BD_ADDR mismatch on Read_BD_ADDR; tearing down radio for re-bringup");
+        tearDownRadio(EIO);
+        return false;
+      }
       if (!taken) break;
       memmove(gStream, gStream + taken, p.rawHave - taken);
       p.rawHave -= taken;
@@ -1129,10 +1135,11 @@ void Sm8750Bluetooth::pump()
       }
       drainShimRx();
     }
+    return true;
   };
-  flush();
+  if (!flush()) return;
   (void)portPoll(p);
-  flush();
+  if (!flush()) return;
   if (!attached) {
     qbt_transport_finish_close();
   } else {
@@ -1176,7 +1183,7 @@ void Sm8750Bluetooth::pump()
         return;
       }
       (void)portPoll(p);
-      flush();
+      if (!flush()) return;
     }
     if (__atomic_load_n(&qbt_transport_drain_waiters, __ATOMIC_ACQUIRE)) {
       const bool wireIdle = !fShim->txPending() &&
@@ -1343,6 +1350,7 @@ void Sm8750Bluetooth::levels()
   }
   fwDrop();
   sm8750_bt_firmware_close();
+  if (!rc && fShim) fShim->setExpectedBdAddrDisplay(gAddress);
   memset(gAddress, 0, sizeof gAddress);
   gB.up = !rc;
   char state[160];
@@ -1392,7 +1400,7 @@ void Sm8750Bluetooth::run()
       const uint32_t obs = fUartIrq.wake.load();
       const uint64_t rxBefore = gB.port.rxBytes, txBefore = fTxPackets, shimBefore = fShimRxDelivered;
       pump();
-      const bool rxPending = (detail::seRd(gB.port, kRxFifoStatus) & kRxWordsMask) != 0;
+      const bool rxPending = (!fBootError && gB.uart.clocked) && (detail::seRd(gB.port, kRxFifoStatus) & kRxWordsMask) != 0;
       const bool drainPending = __atomic_load_n(&qbt_transport_drain_waiters, __ATOMIC_ACQUIRE) != 0;
       const bool attached = qbt_transport_active();
       const bool txWork = attached && fShim->hasTxWork();

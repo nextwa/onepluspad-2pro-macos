@@ -1458,6 +1458,133 @@ static void testHciResetResyncsWedgedRxFramer()
   assert(shim.rxFramer.pos == 0u && shim.takeRxResetComplete());
 }
 
+static void testReadBdAddrVerificationAndPostCrashRecovery()
+{
+  ErhaiBtHciShim shim;
+  shim.resetController();
+  const uint8_t expectedDisplay[6] = {0x22, 0x33, 0x44, 0x55, 0x66, 0x77};
+  shim.setExpectedBdAddrDisplay(expectedDisplay);
+
+  Fifo txIn;
+  std::vector<std::vector<uint8_t>> toCtrl;
+  std::vector<uint8_t> toHost;
+
+  // 1. Matching Read_BD_ADDR (0x1009) Command Complete (little-endian wire order) passes verbatim
+  // across byte-by-byte delivery and partial TTY RX FIFO backpressure.
+  txIn.push({0x01, 0x09, 0x10, 0x00});
+  drainAllTx(shim, txIn, toCtrl, toHost);
+  assert(toCtrl.size() == 1u && toHost.empty());
+  toCtrl.clear();
+  const uint8_t matchingCc[13] = {
+      0x04, 0x0e, 0x0a, 0x01, 0x09, 0x10, 0x00,
+      0x77, 0x66, 0x55, 0x44, 0x33, 0x22,
+  };
+  for (size_t i = 0; i < sizeof(matchingCc); ++i) {
+    assert(shim.forwardRealRx(matchingCc + i, 1u, [&](const uint8_t *p, size_t n) {
+      const size_t take = n > 4u ? 4u : n;
+      toHost.insert(toHost.end(), p, p + take);
+      return take;
+    }) == 1u);
+  }
+  assert(shim.hasDrainableRx());
+  while (shim.hasDrainableRx()) {
+    (void)shim.drainHeldRx([&](const uint8_t *p, size_t n) {
+      const size_t take = n > 4u ? 4u : n;
+      toHost.insert(toHost.end(), p, p + take);
+      return take;
+    });
+  }
+  assert(!shim.takeBdAddrMismatch());
+  assert(shim.rxFramer.pos == 0u);
+  assert(toHost.size() == sizeof(matchingCc) && std::memcmp(toHost.data(), matchingCc, sizeof(matchingCc)) == 0);
+  toHost.clear();
+
+  // 2. Interleaved unrelated events while Read_BD_ADDR is pending (LE Meta, 0x1002 with cmd-mask
+  // patching, unrelated plen=0x0a Command Complete) must pass cleanly and preserve 0x1002 patching,
+  // while a subsequent mismatched 0x1009 reply is suppressed (0 bytes delivered) and signals mismatch.
+  txIn.push({0x01, 0x09, 0x10, 0x00});
+  drainAllTx(shim, txIn, toCtrl, toHost);
+  toCtrl.clear();
+
+  std::vector<uint8_t> interleaved;
+  // Unrelated LE Meta event (len=3 -> 6 bytes)
+  const uint8_t leEv[6] = {0x04, 0x3e, 0x03, 0x02, 0x00, 0x00};
+  interleaved.insert(interleaved.end(), leEv, leEv + sizeof(leEv));
+  // 0x1002 Read_Local_Supported_Commands CC (plen=0x44 -> 71 bytes; byte 25 gets |= 0x0c)
+  std::vector<uint8_t> cc1002(71u, 0x00u);
+  cc1002[0] = 0x04u; cc1002[1] = 0x0eu; cc1002[2] = 0x44u; cc1002[3] = 0x01u;
+  cc1002[4] = 0x02u; cc1002[5] = 0x10u; cc1002[6] = 0x00u;
+  interleaved.insert(interleaved.end(), cc1002.begin(), cc1002.end());
+  // Unrelated plen=0x0a CC with different opcode (0x1004)
+  const uint8_t otherLen10Cc[13] = {0x04, 0x0e, 0x0a, 0x01, 0x04, 0x10, 0x00, 1, 2, 3, 4, 5, 6};
+  interleaved.insert(interleaved.end(), otherLen10Cc, otherLen10Cc + sizeof(otherLen10Cc));
+  // Mismatched 0x1009 reply (controller reverted to default address after internal reset) + trailing event
+  const uint8_t mismatchedCc[13] = {
+      0x04, 0x0e, 0x0a, 0x01, 0x09, 0x10, 0x00,
+      0x66, 0x55, 0x44, 0x33, 0x22, 0x11,
+  };
+  const uint8_t trailingEv[6] = {0x04, 0x3e, 0x03, 0x02, 0x01, 0x02};
+  interleaved.insert(interleaved.end(), mismatchedCc, mismatchedCc + sizeof(mismatchedCc));
+  interleaved.insert(interleaved.end(), trailingEv, trailingEv + sizeof(trailingEv));
+
+  const size_t expectedForwarded = sizeof(leEv) + cc1002.size() + sizeof(otherLen10Cc);
+  const size_t consumed = shim.forwardRealRx(interleaved.data(), interleaved.size(), [&](const uint8_t *p, size_t n) {
+    toHost.insert(toHost.end(), p, p + n);
+    return n;
+  });
+  assert(consumed == expectedForwarded + sizeof(mismatchedCc));
+  assert(shim.takeBdAddrMismatch());
+  assert(!shim.takeBdAddrMismatch());
+  // Zero bytes of the mismatched 0x1009 reply or trailing event may reach bluetoothd.
+  assert(toHost.size() == expectedForwarded);
+  // Verify 0x1002 byte 25 still received the 0x0c command-mask patch across the bdAddrHold flush.
+  assert((toHost[sizeof(leEv) + 25u] & 0x0cu) == 0x0cu);
+  toHost.clear();
+
+  // 3. resetController() clears transient hold/mismatch state but keeps expectedBdAddr armed;
+  // non-zero status on 0x1009 is forwarded verbatim as an HCI error rather than an address mismatch.
+  shim.resetController();
+  assert(shim.hasExpectedBdAddr);
+  txIn.push({0x01, 0x09, 0x10, 0x00});
+  drainAllTx(shim, txIn, toCtrl, toHost);
+  toCtrl.clear();
+  const uint8_t err1009Cc[13] = {0x04, 0x0e, 0x0a, 0x01, 0x09, 0x10, 0x0c, 0, 0, 0, 0, 0, 0};
+  assert(shim.forwardRealRx(err1009Cc, sizeof(err1009Cc), [&](const uint8_t *p, size_t n) {
+    toHost.insert(toHost.end(), p, p + n);
+    return n;
+  }) == sizeof(err1009Cc));
+  assert(!shim.takeBdAddrMismatch());
+  assert(toHost.size() == sizeof(err1009Cc));
+  toHost.clear();
+
+  // 4. End-to-end replay of #722 wake crash: wedged rxFramer -> resetSession() -> HCI_Reset CC
+  // resyncs framer -> host issues 0x1009 -> post-SSR default BD_ADDR is caught before bluetoothd.
+  const uint8_t dumpNoise[9] = {0x02, 0x11, 0x22, 0xdc, 0x05, 0xaa, 0xbb, 0xcc, 0xdd};
+  assert(shim.forwardRealRx(dumpNoise, sizeof(dumpNoise), [](const uint8_t *, size_t n) { return n; }) ==
+         sizeof(dumpNoise));
+  assert(shim.rxFramer.pos == 9u);
+  shim.resetSession();
+  txIn.push({0x01, 0x03, 0x0c, 0x00});
+  drainAllTx(shim, txIn, toCtrl, toHost);
+  toCtrl.clear();
+  const uint8_t ccReset[7] = {0x04, 0x0e, 0x04, 0x01, 0x03, 0x0c, 0x00};
+  assert(shim.forwardRealRx(ccReset, sizeof(ccReset), [&](const uint8_t *p, size_t n) {
+    toHost.insert(toHost.end(), p, p + n);
+    return n;
+  }) == sizeof(ccReset));
+  assert(shim.rxFramer.pos == 0u && shim.takeRxResetComplete());
+  toHost.clear();
+
+  txIn.push({0x01, 0x09, 0x10, 0x00});
+  drainAllTx(shim, txIn, toCtrl, toHost);
+  toCtrl.clear();
+  assert(shim.forwardRealRx(mismatchedCc, sizeof(mismatchedCc), [&](const uint8_t *p, size_t n) {
+    toHost.insert(toHost.end(), p, p + n);
+    return n;
+  }) == sizeof(mismatchedCc));
+  assert(shim.takeBdAddrMismatch() && toHost.empty());
+}
+
 }  // namespace
 
 int main()
@@ -1474,6 +1601,7 @@ int main()
   testSrsAtomicScanTranslation();
   testExtAdvSetRandDeferredReplay();
   testHciResetResyncsWedgedRxFramer();
+  testReadBdAddrVerificationAndPostCrashRecovery();
   std::puts("hci_shim: Broadcom VSCs, SRS atomic scan translation, deferred ExtAdv rand-addr replay, continuous RX framer, HCI_Reset RX resync, LE address/mask/PB sanitization, ready events, HFP/SCO routing, oversized drop and A2DP MTU PASS");
   return 0;
 }

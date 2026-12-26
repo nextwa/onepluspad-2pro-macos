@@ -25,7 +25,9 @@
 //     0x0c5a/0x0c5b, learns Read_Buffer_Size (0x1005) SCO MTU and LE_Read_Local_Supported_Features
 //     (0x2003) capability bits, filters unsupported LE_Set_Event_Mask (0x2001) bits such as BT 5.4
 //     PAwR bit 40, tracks active LE handles to normalize LE ACL TX PB=0b10 -> 0b00, and completes
-//     passive BLE 5.0 0x3e/0x07 & 0x3e/0x0c link-ready events after 0x3e/0x04.
+//     passive BLE 5.0 0x3e/0x07 & 0x3e/0x0c link-ready events after 0x3e/0x04, and verifies
+//     Read_BD_ADDR (0x1009) replies against the configured address so a post-crash controller
+//     reset never leaks a default BD_ADDR into bluetoothd's keychain identity check.
 #pragma once
 #include <stddef.h>
 #include <stdint.h>
@@ -71,6 +73,32 @@ struct ErhaiBtHciShim {
   {
     const bool was = rxResetComplete;
     rxResetComplete = false;
+    return was;
+  }
+
+  bool hasExpectedBdAddr = false;
+  uint8_t expectedBdAddrLe[6] = {};
+  bool readBdAddrPending = false;
+  bool bdAddrMismatch = false;
+  uint8_t bdAddrHold[13] = {};
+  size_t bdAddrHoldLen = 0;
+  uint8_t bdAddrFlush[13] = {};
+  size_t bdAddrFlushPos = 0;
+  size_t bdAddrFlushLen = 0;
+
+  // Stores the tablet's configured public BD_ADDR (MSB-first display order) in HCI
+  // little-endian wire order (Bluetooth Core Spec Vol 4 Part E 7.4.6 Read_BD_ADDR).
+  void setExpectedBdAddrDisplay(const uint8_t display[6])
+  {
+    if (!display) return;
+    for (size_t i = 0; i < 6u; ++i) expectedBdAddrLe[i] = display[5u - i];
+    hasExpectedBdAddr = true;
+  }
+
+  bool takeBdAddrMismatch()
+  {
+    const bool was = bdAddrMismatch;
+    bdAddrMismatch = false;
     return was;
   }
 
@@ -153,6 +181,8 @@ struct ErhaiBtHciShim {
     for (size_t i = 0; i < advRandHoldLen; ++i) (void)filterRxByte(rxFramer, advRandHold[i]);
     for (size_t i = scanFlushPos; i < scanFlushLen; ++i) (void)filterRxByte(rxFramer, scanFlush[i]);
     for (size_t i = 0; i < scanHoldLen; ++i) (void)filterRxByte(rxFramer, scanHold[i]);
+    for (size_t i = bdAddrFlushPos; i < bdAddrFlushLen; ++i) (void)filterRxByte(rxFramer, bdAddrFlush[i]);
+    for (size_t i = 0; i < bdAddrHoldLen; ++i) (void)filterRxByte(rxFramer, bdAddrHold[i]);
     txHave = 0;
     txNeed = 0;
     txDiscard = 0;
@@ -169,6 +199,11 @@ struct ErhaiBtHciShim {
     advRandHoldLen = 0;
     advRandFlushPos = 0;
     advRandFlushLen = 0;
+    readBdAddrPending = false;
+    bdAddrMismatch = false;
+    bdAddrHoldLen = 0;
+    bdAddrFlushPos = 0;
+    bdAddrFlushLen = 0;
     pendingSetRandHead = 0;
     pendingSetRandCount = 0;
     pendingRemoveHead = 0;
@@ -204,6 +239,11 @@ struct ErhaiBtHciShim {
     scanHoldLen = 0;
     scanFlushPos = 0;
     scanFlushLen = 0;
+    readBdAddrPending = false;
+    bdAddrMismatch = false;
+    bdAddrHoldLen = 0;
+    bdAddrFlushPos = 0;
+    bdAddrFlushLen = 0;
   }
 
   void resetController()
@@ -263,7 +303,7 @@ struct ErhaiBtHciShim {
   bool hasTxWork() const { return txReady || synthTxLen != 0; }
   bool hasDrainableRx() const
   {
-    return scanFlushLen != 0 || advRandFlushLen != 0 || (rxLen != 0 && rxFramer.pos == 0);
+    return scanFlushLen != 0 || advRandFlushLen != 0 || bdAddrFlushLen != 0 || (rxLen != 0 && rxFramer.pos == 0);
   }
   bool hasReadyWork() const { return hasTxWork() || hasDrainableRx(); }
   size_t rxAvailable() const { return rxLen; }
@@ -349,6 +389,8 @@ struct ErhaiBtHciShim {
         rxFramer.resyncOnResetCc = true;
         rxFramer.resetTailLen = 0u;
       }
+    } else if (opcode == 0x1009u && plen == 0u && hasExpectedBdAddr) {
+      readBdAddrPending = true;
     } else if (opcode == 0x2005u && plen == 6u) {
       hasRandomAddress = true;
     } else if (opcode == 0x2035u && plen == 7u) {
@@ -572,6 +614,8 @@ struct ErhaiBtHciShim {
           self->advSetCreatedMask = 0;
           self->advSetRandCachedMask = 0;
           self->advSetRandAppliedMask = 0;
+        } else if (ccOp == 0x1009u) {
+          self->readBdAddrPending = false;
         }
       } else if (self && f.hdr[1] == 0x0fu && f.total >= 7u) {
         const uint16_t csOp = uint16_t(f.hdr[5]) | (uint16_t(b) << 8);
@@ -581,6 +625,8 @@ struct ErhaiBtHciShim {
         } else if (csOp == 0x203cu && self->pendingRemoveCount > 0u) {
           self->pendingRemoveHead = uint8_t((self->pendingRemoveHead + 1u) % kPendingAdvQueueCap);
           --self->pendingRemoveCount;
+        } else if (csOp == 0x1009u) {
+          self->readBdAddrPending = false;
         }
       }
       if (f.hdr[1] == 0x0eu && f.hdr[2] == 0x44u && f.hdr[4] == 0x02u && f.hdr[5] == 0x10u && b == 0x00u)
@@ -857,10 +903,34 @@ struct ErhaiBtHciShim {
   }
 
   template <class Deliver>
+  bool flushBdAddrHeld(Deliver &&deliver)
+  {
+    while (bdAddrFlushPos < bdAddrFlushLen) {
+      uint8_t tmp[13];
+      const size_t rem = bdAddrFlushLen - bdAddrFlushPos;
+      RxFramer trial = rxFramer;
+      trial.stopAfterFrame = false;
+      for (size_t i = 0; i < rem; ++i) {
+        const uint8_t *q = bdAddrFlush + bdAddrFlushPos + i;
+        tmp[i] = filterRxByte(trial, q[0], nullptr, i + 1u < rem ? q[1] : -1);
+      }
+      const size_t took = deliver(tmp, rem);
+      for (size_t i = 0; i < took; ++i)
+        (void)filterRxByte(rxFramer, bdAddrFlush[bdAddrFlushPos + i], this);
+      bdAddrFlushPos += took;
+      if (took < rem) return false;
+    }
+    bdAddrFlushPos = 0;
+    bdAddrFlushLen = 0;
+    return true;
+  }
+
+  template <class Deliver>
   bool drainHeldRx(Deliver &&deliver)
   {
     if (scanFlushPos < scanFlushLen && !flushScanHeld(deliver)) return false;
     if (advRandFlushPos < advRandFlushLen && !flushAdvRandHeld(deliver)) return false;
+    if (bdAddrFlushPos < bdAddrFlushLen && !flushBdAddrHeld(deliver)) return false;
     return true;
   }
 
@@ -871,9 +941,9 @@ struct ErhaiBtHciShim {
     size_t totalAccepted = 0;
     while (totalAccepted < n) {
       if (!drainHeldRx(deliver)) break;
-      if (rxLen != 0 && rxFramer.pos == 0 && scanHoldLen == 0 && advRandHoldLen == 0) break;
+      if (rxLen != 0 && rxFramer.pos == 0 && scanHoldLen == 0 && advRandHoldLen == 0 && bdAddrHoldLen == 0) break;
 
-      if (advRandTrans != AdvRandTrans::Idle && rxFramer.pos == 0 &&
+      if (bdAddrHoldLen == 0 && advRandTrans != AdvRandTrans::Idle && rxFramer.pos == 0 &&
           (advRandHoldLen > 0 || p[totalAccepted] == 0x04u)) {
         const uint8_t b = p[totalAccepted++];
         advRandHold[advRandHoldLen++] = b;
@@ -970,7 +1040,7 @@ struct ErhaiBtHciShim {
         continue;
       }
 
-      if (scanTrans != ScanTrans::Idle && rxFramer.pos == 0 &&
+      if (bdAddrHoldLen == 0 && scanTrans != ScanTrans::Idle && rxFramer.pos == 0 &&
           (scanHoldLen > 0 || p[totalAccepted] == 0x04u)) {
         const uint8_t b = p[totalAccepted++];
         scanHold[scanHoldLen++] = b;
@@ -1002,6 +1072,53 @@ struct ErhaiBtHciShim {
         continue;
       }
 
+      // Bluetooth Core Spec Vol 4 Part E 7.4.6: Read_BD_ADDR (0x1009) Command Complete is 13 bytes
+      // [04 0e 0a ncmd 09 10 status bd_addr[6 LE]]. Hold before delivery to bluetoothd so a controller
+      // that reverted to its default address after an internal reset never triggers keychain wipe.
+      if (hasExpectedBdAddr && rxFramer.pos == 0 &&
+          (bdAddrHoldLen > 0 || (readBdAddrPending && scanTrans == ScanTrans::Idle &&
+                                 advRandTrans == AdvRandTrans::Idle && p[totalAccepted] == 0x04u))) {
+        const uint8_t b = p[totalAccepted++];
+        bdAddrHold[bdAddrHoldLen++] = b;
+        bool mismatch = false;
+        if (bdAddrHoldLen == 2u && bdAddrHold[1] != 0x0eu) {
+          mismatch = true;
+        } else if (bdAddrHoldLen == 3u && bdAddrHold[2] != 0x0au) {
+          mismatch = true;
+        } else if (bdAddrHoldLen == 6u) {
+          const uint16_t ccOp = uint16_t(bdAddrHold[4]) | (uint16_t(bdAddrHold[5]) << 8);
+          if (ccOp != 0x1009u) mismatch = true;
+        }
+        if (mismatch) {
+          for (size_t i = 0; i < bdAddrHoldLen; ++i) bdAddrFlush[i] = bdAddrHold[i];
+          bdAddrFlushPos = 0;
+          bdAddrFlushLen = bdAddrHoldLen;
+          bdAddrHoldLen = 0;
+          if (!flushBdAddrHeld(deliver)) break;
+        } else if (bdAddrHoldLen == 13u) {
+          readBdAddrPending = false;
+          bool addrOk = (bdAddrHold[6] != 0x00u);
+          if (!addrOk) {
+            addrOk = true;
+            for (size_t i = 0; i < 6u; ++i) addrOk = addrOk && (bdAddrHold[7u + i] == expectedBdAddrLe[i]);
+          }
+          if (addrOk) {
+            for (size_t i = 0; i < 13u; ++i) bdAddrFlush[i] = bdAddrHold[i];
+            bdAddrFlushPos = 0;
+            bdAddrFlushLen = 13u;
+            bdAddrHoldLen = 0;
+            if (!flushBdAddrHeld(deliver)) break;
+          } else {
+            bdAddrHoldLen = 0;
+            bdAddrFlushPos = 0;
+            bdAddrFlushLen = 0;
+            bdAddrMismatch = true;
+            break;
+          }
+        }
+        continue;
+      }
+
       uint8_t tmp[256];
       const size_t rem = n - totalAccepted;
       const size_t limit = rem < sizeof(tmp) ? rem : sizeof(tmp);
@@ -1018,7 +1135,8 @@ struct ErhaiBtHciShim {
         tmp[i] = filterRxByte(trial, q[0], nullptr, next);
         if (trial.stopAfterFrame || (rxLen != 0 && trial.pos == 0) ||
             (scanTrans != ScanTrans::Idle && trial.pos == 0) ||
-            (advRandTrans != AdvRandTrans::Idle && trial.pos == 0)) {
+            (advRandTrans != AdvRandTrans::Idle && trial.pos == 0) ||
+            (readBdAddrPending && trial.pos == 0)) {
           chunk = i + 1u;
           break;
         }
